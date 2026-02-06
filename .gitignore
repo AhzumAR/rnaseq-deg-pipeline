@@ -1,0 +1,29 @@
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+
+# renv keeps the lockfile in git, but the local package library is machine-specific.
+renv/library/
+renv/python/
+renv/staging/
+
+# Downloaded/generated analysis artifacts.
+data/raw/*
+data/processed/*
+figures/*
+results/*
+reports/*
+
+# Keep folder structure visible in a fresh clone.
+!data/raw/.gitkeep
+!data/processed/.gitkeep
+!figures/.gitkeep
+!results/.gitkeep
+!reports/.gitkeep
+
+# OS/editor noise.
+.DS_Store
+Thumbs.db
+*.swp
+*.swo

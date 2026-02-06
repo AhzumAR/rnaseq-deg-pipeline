@@ -1,0 +1,8 @@
+^.*\.Rproj$
+^\.Rproj\.user$
+^renv$
+^data/raw$
+^data/processed$
+^figures$
+^results$
+^reports$
