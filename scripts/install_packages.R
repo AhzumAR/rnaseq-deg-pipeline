@@ -4,7 +4,13 @@ if (!requireNamespace("renv", quietly = TRUE)) {
   install.packages("renv")
 }
 
-renv::activate()
+if (!file.exists("renv/activate.R")) {
+  renv::init(bare = TRUE, restart = FALSE)
+} else {
+  renv::activate()
+}
+
+renv::settings$snapshot.type("all")
 
 if (!requireNamespace("BiocManager", quietly = TRUE)) {
   install.packages("BiocManager")
@@ -55,11 +61,11 @@ install_cran_if_missing <- function(packages) {
 install_bioc_if_missing <- function(packages) {
   missing <- packages[!vapply(packages, requireNamespace, logical(1), quietly = TRUE)]
   if (length(missing) > 0) {
-    BiocManager::install(missing, ask = FALSE, update = TRUE)
+    BiocManager::install(missing, ask = FALSE, update = FALSE)
   }
 }
 
 install_cran_if_missing(cran_packages)
 install_bioc_if_missing(bioc_packages)
 
-renv::snapshot(prompt = FALSE)
+renv::snapshot(type = "all", prompt = FALSE)
