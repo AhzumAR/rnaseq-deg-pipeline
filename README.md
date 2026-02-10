@@ -13,7 +13,8 @@ Primary dataset: **GSE152418**, "Systems biological assessment of immunity to se
 Why this dataset is a good fit:
 
 - Human bulk RNA-seq from peripheral blood mononuclear cells (PBMCs)
-- Clear two-group comparison: 17 COVID-19 subjects vs 17 healthy controls
+- Clear primary comparison: 16 acute COVID-19 samples vs 17 healthy controls
+- One additional convalescent sample is retained in metadata but excluded from the primary two-group contrast
 - Raw count matrix available as a GEO supplementary file
 - Strong biological signal expected in immune, interferon, cytokine, antigen presentation, and inflammatory pathways
 - Associated publication available for comparison and interpretation

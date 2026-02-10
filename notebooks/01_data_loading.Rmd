@@ -1,0 +1,418 @@
+---
+title: "01 Data Loading and Exploration"
+subtitle: "GSE152418 PBMC RNA-seq: COVID-19 vs healthy controls"
+author: "Zaeem"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    theme: cosmo
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 8,
+  fig.height = 5,
+  dpi = 150
+)
+
+set.seed(2026)
+options(stringsAsFactors = FALSE)
+```
+
+## Purpose
+
+This notebook downloads and inspects the public GEO dataset **GSE152418**, a bulk RNA-seq study of peripheral blood mononuclear cells (PBMCs) from COVID-19 subjects and healthy controls.
+
+The goal for this phase is to produce clean, reusable inputs for downstream QC and differential expression:
+
+- GEO sample metadata
+- raw gene count matrix
+- primary-analysis metadata for acute COVID-19 vs healthy controls
+- primary-analysis count matrix with samples aligned to metadata
+
+## Packages
+
+```{r packages}
+required_packages <- c(
+  "dplyr",
+  "forcats",
+  "GEOquery",
+  "ggplot2",
+  "glue",
+  "here",
+  "janitor",
+  "knitr",
+  "readr",
+  "stringr",
+  "tibble",
+  "tidyr"
+)
+
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing_packages) > 0) {
+  stop(
+    "Missing required packages: ",
+    paste(missing_packages, collapse = ", "),
+    ". Run source('scripts/install_packages.R') from the project root."
+  )
+}
+
+library(dplyr)
+library(forcats)
+library(GEOquery)
+library(ggplot2)
+library(glue)
+library(here)
+library(janitor)
+library(knitr)
+library(readr)
+library(stringr)
+library(tibble)
+library(tidyr)
+```
+
+```{r paths}
+project_root <- here::here()
+raw_dir <- here::here("data", "raw")
+processed_dir <- here::here("data", "processed")
+
+dir.create(raw_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(processed_dir, recursive = TRUE, showWarnings = FALSE)
+
+geo_accession <- "GSE152418"
+count_file_name <- "GSE152418_p20047_Study1_RawCounts.txt.gz"
+count_file <- here::here("data", "raw", geo_accession, count_file_name)
+```
+
+## Download GEO Supplementary Counts
+
+```{r download-counts}
+if (!file.exists(count_file)) {
+  GEOquery::getGEOSuppFiles(
+    GEO = geo_accession,
+    baseDir = raw_dir,
+    makeDirectory = TRUE
+  )
+}
+
+stopifnot(file.exists(count_file))
+
+file.info(count_file) |>
+  tibble::rownames_to_column("path") |>
+  transmute(
+    file = basename(path),
+    size_mb = round(size / 1024^2, 2),
+    modified = mtime
+  ) |>
+  knitr::kable()
+```
+
+## Load Raw Count Matrix
+
+```{r load-counts}
+raw_counts_tbl <- readr::read_tsv(count_file, show_col_types = FALSE)
+
+raw_counts_tbl |>
+  slice_head(n = 5) |>
+  select(1:min(8, ncol(raw_counts_tbl))) |>
+  knitr::kable()
+```
+
+```{r count-dimensions}
+count_sample_ids <- setdiff(names(raw_counts_tbl), "ENSEMBLID")
+
+count_matrix <- raw_counts_tbl |>
+  tibble::column_to_rownames("ENSEMBLID") |>
+  as.matrix()
+
+storage.mode(count_matrix) <- "integer"
+
+count_summary <- tibble(
+  metric = c(
+    "genes",
+    "samples",
+    "duplicated_gene_ids",
+    "negative_counts",
+    "missing_counts"
+  ),
+  value = c(
+    nrow(count_matrix),
+    ncol(count_matrix),
+    sum(duplicated(rownames(count_matrix))),
+    sum(count_matrix < 0),
+    sum(is.na(count_matrix))
+  )
+)
+
+count_summary |>
+  knitr::kable()
+```
+
+## Download GEO Metadata
+
+```{r download-metadata}
+gse <- GEOquery::getGEO(
+  GEO = geo_accession,
+  GSEMatrix = TRUE,
+  getGPL = FALSE
+)
+
+stopifnot(length(gse) == 1)
+
+raw_metadata <- Biobase::pData(gse[[1]])
+
+raw_metadata |>
+  select(title, geo_accession, source_name_ch1, `disease state:ch1`, `severity:ch1`, `gender:ch1`) |>
+  slice_head(n = 10) |>
+  knitr::kable()
+```
+
+## Clean Metadata
+
+```{r clean-metadata}
+sample_metadata <- raw_metadata |>
+  tibble::as_tibble() |>
+  transmute(
+    sample_id = title,
+    geo_accession = geo_accession,
+    cell_type = `cell type:ch1`,
+    days_post_symptom_onset = readr::parse_number(`days_post_symptom_onset:ch1`),
+    disease_state = `disease state:ch1`,
+    gender = `gender:ch1`,
+    geographic_location = `geographical location:ch1`,
+    severity = `severity:ch1`
+  ) |>
+  mutate(
+    condition = case_when(
+      disease_state == "Healthy" ~ "healthy",
+      disease_state == "COVID-19" ~ "covid19",
+      disease_state == "Convalescent" ~ "convalescent",
+      TRUE ~ janitor::make_clean_names(disease_state)
+    ),
+    condition = factor(condition, levels = c("healthy", "covid19", "convalescent")),
+    primary_analysis = condition %in% c("healthy", "covid19")
+  )
+
+sample_metadata |>
+  count(condition, severity, primary_analysis, name = "n") |>
+  arrange(condition, severity) |>
+  knitr::kable()
+```
+
+```{r metadata-overview}
+sample_metadata |>
+  count(condition, name = "samples") |>
+  mutate(percent = round(100 * samples / sum(samples), 1)) |>
+  knitr::kable()
+```
+
+The primary two-group analysis will compare the 16 acute COVID-19 samples against the 17 healthy controls. The single convalescent sample is retained in the full metadata table but excluded from the primary contrast because one convalescent replicate is not enough to estimate a separate condition effect reliably.
+
+## Verify Sample Alignment
+
+```{r sample-alignment}
+metadata_sample_ids <- sample_metadata$sample_id
+
+alignment_checks <- tibble(
+  check = c(
+    "count_samples_in_metadata",
+    "metadata_samples_in_counts",
+    "same_order_before_reordering"
+  ),
+  passed = c(
+    all(count_sample_ids %in% metadata_sample_ids),
+    all(metadata_sample_ids %in% count_sample_ids),
+    identical(count_sample_ids, metadata_sample_ids)
+  )
+)
+
+alignment_checks |>
+  knitr::kable()
+
+missing_from_metadata <- setdiff(count_sample_ids, metadata_sample_ids)
+missing_from_counts <- setdiff(metadata_sample_ids, count_sample_ids)
+
+if (length(missing_from_metadata) > 0 || length(missing_from_counts) > 0) {
+  stop(glue(
+    "Sample mismatch. Missing from metadata: {paste(missing_from_metadata, collapse = ', ')}. ",
+    "Missing from counts: {paste(missing_from_counts, collapse = ', ')}."
+  ))
+}
+```
+
+```{r primary-analysis-objects}
+analysis_metadata <- sample_metadata |>
+  filter(primary_analysis) |>
+  arrange(condition, sample_id) |>
+  mutate(
+    condition = forcats::fct_drop(condition),
+    condition = relevel(condition, ref = "healthy")
+  )
+
+analysis_count_matrix <- count_matrix[, analysis_metadata$sample_id, drop = FALSE]
+
+stopifnot(identical(colnames(analysis_count_matrix), analysis_metadata$sample_id))
+
+tibble(
+  object = c("analysis_count_matrix", "analysis_metadata"),
+  rows = c(nrow(analysis_count_matrix), nrow(analysis_metadata)),
+  columns = c(ncol(analysis_count_matrix), ncol(analysis_metadata))
+) |>
+  knitr::kable()
+```
+
+## Library Size Exploration
+
+```{r library-sizes}
+library_sizes <- tibble(
+  sample_id = colnames(count_matrix),
+  library_size = colSums(count_matrix)
+) |>
+  left_join(sample_metadata, by = "sample_id") |>
+  mutate(sample_id = forcats::fct_reorder(sample_id, library_size))
+
+library_sizes |>
+  group_by(condition) |>
+  summarise(
+    samples = n(),
+    min_millions = round(min(library_size) / 1e6, 2),
+    median_millions = round(median(library_size) / 1e6, 2),
+    mean_millions = round(mean(library_size) / 1e6, 2),
+    max_millions = round(max(library_size) / 1e6, 2),
+    .groups = "drop"
+  ) |>
+  knitr::kable()
+```
+
+```{r library-size-plot}
+ggplot(library_sizes, aes(x = sample_id, y = library_size / 1e6, fill = condition)) +
+  geom_col(width = 0.8) +
+  coord_flip() +
+  scale_fill_manual(
+    values = c(
+      healthy = "#2A9D8F",
+      covid19 = "#D1495B",
+      convalescent = "#6C757D"
+    ),
+    drop = FALSE
+  ) +
+  labs(
+    x = NULL,
+    y = "Library size (millions of reads)",
+    fill = "Condition",
+    title = "Raw library sizes across GSE152418 samples"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.major.y = element_blank())
+```
+
+## Gene-Level Count Summary
+
+```{r gene-summary}
+gene_summary <- tibble(
+  ensembl_id = rownames(count_matrix),
+  total_count = rowSums(count_matrix),
+  mean_count = rowMeans(count_matrix),
+  detected_samples = rowSums(count_matrix > 0)
+)
+
+gene_summary |>
+  summarise(
+    genes = n(),
+    genes_with_any_counts = sum(total_count > 0),
+    genes_detected_in_at_least_2_samples = sum(detected_samples >= 2),
+    genes_with_total_count_at_least_10 = sum(total_count >= 10),
+    median_total_count = median(total_count),
+    max_total_count = max(total_count)
+  ) |>
+  knitr::kable()
+```
+
+```{r gene-detection-plot}
+ggplot(gene_summary, aes(x = detected_samples)) +
+  geom_histogram(binwidth = 1, boundary = -0.5, fill = "#3B6EA8", color = "white") +
+  scale_x_continuous(breaks = seq(0, ncol(count_matrix), by = 4)) +
+  labs(
+    x = "Samples with nonzero counts",
+    y = "Genes",
+    title = "Gene detection frequency across samples"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+## Save Processed Inputs
+
+```{r save-processed}
+readr::write_csv(
+  sample_metadata,
+  here::here("data", "processed", "sample_metadata_full.csv")
+)
+
+readr::write_csv(
+  analysis_metadata,
+  here::here("data", "processed", "sample_metadata_primary.csv")
+)
+
+saveRDS(
+  count_matrix,
+  here::here("data", "processed", "raw_count_matrix_full.rds")
+)
+
+saveRDS(
+  analysis_count_matrix,
+  here::here("data", "processed", "raw_count_matrix_primary.rds")
+)
+
+tibble(
+  file = c(
+    "sample_metadata_full.csv",
+    "sample_metadata_primary.csv",
+    "raw_count_matrix_full.rds",
+    "raw_count_matrix_primary.rds"
+  ),
+  purpose = c(
+    "All GEO sample metadata, including convalescent sample",
+    "Metadata for acute COVID-19 vs healthy primary analysis",
+    "Raw counts for all 34 samples",
+    "Raw counts for 33 primary-analysis samples"
+  )
+) |>
+  knitr::kable()
+```
+
+## Phase 2 Summary
+
+```{r phase-summary}
+phase_summary <- tibble(
+  item = c(
+    "GEO accession",
+    "Raw count file",
+    "Total genes",
+    "Total samples",
+    "Primary analysis samples",
+    "Primary design"
+  ),
+  value = c(
+    geo_accession,
+    count_file_name,
+    format(nrow(count_matrix), big.mark = ","),
+    ncol(count_matrix),
+    ncol(analysis_count_matrix),
+    "~ condition, healthy as reference; acute COVID-19 vs healthy"
+  )
+)
+
+phase_summary |>
+  knitr::kable()
+```
+
+The Phase 3 QC notebook will use `raw_count_matrix_primary.rds` and `sample_metadata_primary.csv` as inputs. It will filter low-count genes, construct a `DESeqDataSet`, run variance-stabilizing transformation, and evaluate PCA and sample-distance diagnostics before committing to the final DESeq2 design.
