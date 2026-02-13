@@ -1,0 +1,390 @@
+---
+title: "03 Differential Expression Analysis"
+subtitle: "DESeq2 analysis of acute COVID-19 vs healthy PBMC RNA-seq"
+author: "Zaeem"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    theme: cosmo
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 8,
+  fig.height = 5,
+  dpi = 150
+)
+
+set.seed(2026)
+options(stringsAsFactors = FALSE)
+```
+
+## Purpose
+
+This notebook runs the primary differential expression analysis for **acute COVID-19 vs healthy PBMC samples** using DESeq2.
+
+The goals are to:
+
+- fit a negative-binomial generalized linear model with design `~ condition`
+- estimate differential expression for `covid19` relative to `healthy`
+- shrink log2 fold changes with `apeglm`
+- annotate Ensembl gene IDs with gene symbols and Entrez IDs
+- save reusable full and significant result tables for visualization and enrichment
+
+## Packages
+
+```{r packages}
+required_packages <- c(
+  "AnnotationDbi",
+  "apeglm",
+  "DESeq2",
+  "dplyr",
+  "ggplot2",
+  "here",
+  "knitr",
+  "org.Hs.eg.db",
+  "readr",
+  "tibble",
+  "tidyr"
+)
+
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing_packages) > 0) {
+  stop(
+    "Missing required packages: ",
+    paste(missing_packages, collapse = ", "),
+    ". Run source('scripts/install_packages.R') from the project root."
+  )
+}
+
+library(AnnotationDbi)
+library(DESeq2)
+library(dplyr)
+library(ggplot2)
+library(here)
+library(knitr)
+library(org.Hs.eg.db)
+library(readr)
+library(tibble)
+library(tidyr)
+```
+
+```{r paths}
+processed_dir <- here::here("data", "processed")
+results_dir <- here::here("results")
+figures_dir <- here::here("figures")
+
+dir.create(processed_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(results_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(figures_dir, recursive = TRUE, showWarnings = FALSE)
+
+dds_file <- here::here("data", "processed", "dds_primary_prefiltered.rds")
+
+if (!file.exists(dds_file)) {
+  stop("Phase 3 DESeqDataSet is missing. Render notebooks/02_qc.Rmd first.")
+}
+```
+
+## Load QC-Filtered DESeq2 Dataset
+
+```{r load-dds}
+dds <- readRDS(dds_file)
+dds$condition <- relevel(dds$condition, ref = "healthy")
+
+stopifnot(all(c("healthy", "covid19") %in% levels(dds$condition)))
+
+tibble(
+  samples = ncol(dds),
+  genes = nrow(dds),
+  design = as.character(design(dds))
+) |>
+  knitr::kable()
+```
+
+```{r sample-counts}
+as.data.frame(colData(dds)) |>
+  tibble::rownames_to_column("sample_id") |>
+  count(condition, severity, gender, name = "n") |>
+  arrange(condition, severity, gender) |>
+  knitr::kable()
+```
+
+## Run DESeq2
+
+```{r run-deseq}
+dds_de <- DESeq(dds)
+
+resultsNames(dds_de) |>
+  tibble(name = _) |>
+  knitr::kable()
+```
+
+The model coefficient `condition_covid19_vs_healthy` represents acute COVID-19 relative to healthy controls. Positive log2 fold changes indicate higher expression in COVID-19 samples.
+
+```{r extract-results}
+contrast_name <- "condition_covid19_vs_healthy"
+stopifnot(contrast_name %in% resultsNames(dds_de))
+
+res <- results(
+  dds_de,
+  contrast = c("condition", "covid19", "healthy"),
+  alpha = 0.05
+)
+
+res_shrunk <- lfcShrink(
+  dds_de,
+  coef = contrast_name,
+  type = "apeglm"
+)
+
+summary(res)
+```
+
+## Annotate Genes
+
+```{r annotate-results}
+ensembl_ids <- rownames(res_shrunk)
+ensembl_ids_clean <- sub("\\..*$", "", ensembl_ids)
+
+gene_annotations <- AnnotationDbi::select(
+  org.Hs.eg.db,
+  keys = unique(ensembl_ids_clean),
+  keytype = "ENSEMBL",
+  columns = c("ENSEMBL", "SYMBOL", "ENTREZID", "GENENAME")
+) |>
+  as_tibble() |>
+  distinct(ENSEMBL, .keep_all = TRUE)
+
+raw_results_tbl <- as.data.frame(res) |>
+  tibble::rownames_to_column("ensembl_id") |>
+  as_tibble() |>
+  select(
+    ensembl_id,
+    raw_log2_fold_change = log2FoldChange,
+    stat,
+    deseq2_pvalue = pvalue,
+    deseq2_padj = padj
+  )
+
+de_results <- as.data.frame(res_shrunk) |>
+  tibble::rownames_to_column("ensembl_id") |>
+  as_tibble() |>
+  mutate(
+    ensembl_id_clean = sub("\\..*$", "", ensembl_id)
+  ) |>
+  left_join(raw_results_tbl, by = "ensembl_id") |>
+  left_join(gene_annotations, by = c("ensembl_id_clean" = "ENSEMBL")) |>
+  rename(
+    symbol = SYMBOL,
+    entrez_id = ENTREZID,
+    gene_name = GENENAME,
+    shrunken_log2_fold_change = log2FoldChange,
+    shrunken_lfc_se = lfcSE
+  ) |>
+  mutate(
+    pvalue = deseq2_pvalue,
+    padj = deseq2_padj,
+    direction = case_when(
+      !is.na(padj) & padj < 0.05 & shrunken_log2_fold_change > 0 ~ "up_in_covid19",
+      !is.na(padj) & padj < 0.05 & shrunken_log2_fold_change < 0 ~ "down_in_covid19",
+      TRUE ~ "not_significant"
+    ),
+    significant_fdr_05 = !is.na(padj) & padj < 0.05,
+    significant_fdr_05_lfc_1 = significant_fdr_05 & abs(shrunken_log2_fold_change) >= 1
+  ) |>
+  select(
+    ensembl_id,
+    ensembl_id_clean,
+    symbol,
+    entrez_id,
+    gene_name,
+    baseMean,
+    raw_log2_fold_change,
+    shrunken_log2_fold_change,
+    shrunken_lfc_se,
+    stat,
+    pvalue,
+    padj,
+    direction,
+    significant_fdr_05,
+    significant_fdr_05_lfc_1
+  ) |>
+  arrange(padj, desc(abs(shrunken_log2_fold_change)))
+
+de_results |>
+  slice_head(n = 15) |>
+  knitr::kable(digits = 4)
+```
+
+## Differential Expression Summary
+
+```{r de-summary}
+de_summary <- de_results |>
+  summarise(
+    tested_genes = sum(!is.na(pvalue)),
+    genes_with_adjusted_pvalue = sum(!is.na(padj)),
+    fdr_05 = sum(significant_fdr_05, na.rm = TRUE),
+    fdr_05_up = sum(direction == "up_in_covid19", na.rm = TRUE),
+    fdr_05_down = sum(direction == "down_in_covid19", na.rm = TRUE),
+    fdr_05_abs_lfc_1 = sum(significant_fdr_05_lfc_1, na.rm = TRUE)
+  )
+
+de_summary |>
+  tidyr::pivot_longer(everything(), names_to = "metric", values_to = "value") |>
+  knitr::kable()
+```
+
+```{r threshold-summary}
+threshold_summary <- tidyr::crossing(
+  fdr_threshold = c(0.1, 0.05, 0.01),
+  abs_lfc_threshold = c(0, 0.5, 1)
+) |>
+  rowwise() |>
+  mutate(
+    genes = sum(
+      !is.na(de_results$padj) &
+        de_results$padj < fdr_threshold &
+        abs(de_results$shrunken_log2_fold_change) >= abs_lfc_threshold
+    )
+  ) |>
+  ungroup()
+
+threshold_summary |>
+  knitr::kable()
+```
+
+## Top Differentially Expressed Genes
+
+```{r top-up-down}
+top_up <- de_results |>
+  filter(direction == "up_in_covid19") |>
+  arrange(padj, desc(shrunken_log2_fold_change)) |>
+  slice_head(n = 10)
+
+top_down <- de_results |>
+  filter(direction == "down_in_covid19") |>
+  arrange(padj, shrunken_log2_fold_change) |>
+  slice_head(n = 10)
+
+bind_rows(
+  top_up |> mutate(group = "Up in COVID-19"),
+  top_down |> mutate(group = "Down in COVID-19")
+) |>
+  select(group, symbol, ensembl_id, gene_name, baseMean, shrunken_log2_fold_change, pvalue, padj) |>
+  knitr::kable(digits = 4)
+```
+
+## Diagnostic Plots
+
+```{r pvalue-histogram}
+pvalue_plot <- de_results |>
+  filter(!is.na(pvalue)) |>
+  ggplot(aes(x = pvalue)) +
+  geom_histogram(bins = 60, fill = "#3B6EA8", color = "white") +
+  labs(
+    x = "Raw p-value",
+    y = "Genes",
+    title = "DESeq2 p-value distribution"
+  ) +
+  theme_minimal(base_size = 12)
+
+pvalue_plot
+
+ggsave(
+  filename = here::here("figures", "phase4_pvalue_histogram.png"),
+  plot = pvalue_plot,
+  width = 8,
+  height = 5,
+  dpi = 300
+)
+```
+
+```{r lfc-plot}
+lfc_plot <- de_results |>
+  filter(!is.na(padj)) |>
+  mutate(significant = if_else(significant_fdr_05, "FDR < 0.05", "Not significant")) |>
+  ggplot(aes(x = log10(baseMean + 1), y = shrunken_log2_fold_change, color = significant)) +
+  geom_point(alpha = 0.45, size = 0.9) +
+  geom_hline(yintercept = 0, linewidth = 0.3) +
+  scale_color_manual(values = c("FDR < 0.05" = "#D1495B", "Not significant" = "#9AA0A6")) +
+  labs(
+    x = "log10(baseMean + 1)",
+    y = "Shrunken log2 fold change",
+    color = NULL,
+    title = "Mean expression vs shrunken log2 fold change"
+  ) +
+  theme_minimal(base_size = 12)
+
+lfc_plot
+
+ggsave(
+  filename = here::here("figures", "phase4_mean_expression_lfc.png"),
+  plot = lfc_plot,
+  width = 8,
+  height = 5,
+  dpi = 300
+)
+```
+
+## Save Phase 4 Outputs
+
+```{r save-results}
+readr::write_csv(
+  de_results,
+  here::here("results", "phase4_deseq2_all_results.csv")
+)
+
+readr::write_csv(
+  de_results |> filter(significant_fdr_05),
+  here::here("results", "phase4_deseq2_fdr_0_05_results.csv")
+)
+
+readr::write_csv(
+  de_results |> filter(significant_fdr_05_lfc_1),
+  here::here("results", "phase4_deseq2_fdr_0_05_abs_lfc_1_results.csv")
+)
+
+readr::write_csv(
+  de_summary,
+  here::here("results", "phase4_deseq2_summary.csv")
+)
+
+saveRDS(dds_de, here::here("data", "processed", "dds_primary_deseq_fit.rds"))
+saveRDS(res, here::here("data", "processed", "deseq2_results_raw_primary.rds"))
+saveRDS(res_shrunk, here::here("data", "processed", "deseq2_results_shrunk_primary.rds"))
+
+tibble(
+  file = c(
+    "phase4_deseq2_all_results.csv",
+    "phase4_deseq2_fdr_0_05_results.csv",
+    "phase4_deseq2_fdr_0_05_abs_lfc_1_results.csv",
+    "phase4_deseq2_summary.csv",
+    "dds_primary_deseq_fit.rds",
+    "deseq2_results_raw_primary.rds",
+    "deseq2_results_shrunk_primary.rds"
+  ),
+  purpose = c(
+    "Annotated DESeq2 table for all retained genes",
+    "Annotated genes significant at FDR < 0.05",
+    "Annotated genes significant at FDR < 0.05 and absolute shrunken log2FC >= 1",
+    "DE gene-count summary",
+    "Fitted DESeqDataSet for downstream plots",
+    "Unshrunken DESeq2 results object",
+    "apeglm-shrunken DESeq2 results object"
+  )
+) |>
+  knitr::kable()
+```
+
+## Phase 4 Summary
+
+DESeq2 was run with the model `~ condition`, comparing acute COVID-19 samples to healthy controls. The main downstream result table is `results/phase4_deseq2_all_results.csv`; Phase 5 will use it for volcano, MA, heatmap, and gene-level visualizations.
