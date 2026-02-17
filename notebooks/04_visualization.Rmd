@@ -1,0 +1,352 @@
+---
+title: "04 Differential Expression Visualizations"
+subtitle: "Publication-style views of DESeq2 results"
+author: "Zaeem"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    theme: cosmo
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 8,
+  fig.height = 6,
+  dpi = 150
+)
+
+set.seed(2026)
+options(stringsAsFactors = FALSE)
+```
+
+## Purpose
+
+This notebook converts the DESeq2 results from Phase 4 into interpretable figures:
+
+- volcano plot
+- MA plot
+- heatmap of the top 50 differentially expressed genes
+- normalized-count plots for selected high-confidence genes
+
+The project has one primary contrast, acute COVID-19 vs healthy, so a Venn diagram is not generated here. Method-overlap figures are handled in Phase 7.
+
+## Packages
+
+```{r packages}
+required_packages <- c(
+  "DESeq2",
+  "dplyr",
+  "EnhancedVolcano",
+  "forcats",
+  "ggplot2",
+  "here",
+  "knitr",
+  "pheatmap",
+  "readr",
+  "tibble",
+  "tidyr"
+)
+
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing_packages) > 0) {
+  stop(
+    "Missing required packages: ",
+    paste(missing_packages, collapse = ", "),
+    ". Run source('scripts/install_packages.R') from the project root."
+  )
+}
+
+library(DESeq2)
+library(dplyr)
+library(EnhancedVolcano)
+library(forcats)
+library(ggplot2)
+library(here)
+library(knitr)
+library(pheatmap)
+library(readr)
+library(tibble)
+library(tidyr)
+```
+
+```{r paths}
+figures_dir <- here::here("figures")
+results_dir <- here::here("results")
+processed_dir <- here::here("data", "processed")
+
+dir.create(figures_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(results_dir, recursive = TRUE, showWarnings = FALSE)
+
+de_results_file <- here::here("results", "phase4_deseq2_all_results.csv")
+dds_file <- here::here("data", "processed", "dds_primary_deseq_fit.rds")
+vst_file <- here::here("data", "processed", "vst_primary.rds")
+shrunk_results_file <- here::here("data", "processed", "deseq2_results_shrunk_primary.rds")
+
+required_inputs <- c(de_results_file, dds_file, vst_file, shrunk_results_file)
+
+if (!all(file.exists(required_inputs))) {
+  stop("Phase 4 outputs are missing. Render notebooks/03_de_analysis.Rmd first.")
+}
+```
+
+## Load Results
+
+```{r load-results}
+de_results <- readr::read_csv(de_results_file, show_col_types = FALSE) |>
+  mutate(
+    display_label = if_else(!is.na(symbol) & symbol != "", symbol, ensembl_id_clean),
+    neg_log10_padj = -log10(pmax(padj, .Machine$double.xmin)),
+    significance_group = case_when(
+      significant_fdr_05_lfc_1 & shrunken_log2_fold_change > 0 ~ "Up in COVID-19",
+      significant_fdr_05_lfc_1 & shrunken_log2_fold_change < 0 ~ "Down in COVID-19",
+      significant_fdr_05 ~ "FDR < 0.05",
+      TRUE ~ "Not significant"
+    )
+  )
+
+dds_de <- readRDS(dds_file)
+vsd <- readRDS(vst_file)
+res_shrunk <- readRDS(shrunk_results_file)
+
+tibble(
+  genes = nrow(de_results),
+  fdr_05 = sum(de_results$significant_fdr_05, na.rm = TRUE),
+  fdr_05_abs_lfc_1 = sum(de_results$significant_fdr_05_lfc_1, na.rm = TRUE)
+) |>
+  knitr::kable()
+```
+
+## Volcano Plot
+
+```{r volcano}
+top_labels <- de_results |>
+  filter(significant_fdr_05) |>
+  arrange(padj, desc(abs(shrunken_log2_fold_change))) |>
+  slice_head(n = 20) |>
+  pull(display_label)
+
+volcano_plot <- EnhancedVolcano(
+  de_results,
+  lab = de_results$display_label,
+  x = "shrunken_log2_fold_change",
+  y = "padj",
+  selectLab = top_labels,
+  pCutoff = 0.05,
+  FCcutoff = 1,
+  xlab = bquote(~Log[2]~ "fold change, COVID-19 vs healthy"),
+  ylab = bquote(~-Log[10]~ "adjusted p-value"),
+  title = "Differential expression in COVID-19 PBMCs",
+  subtitle = "DESeq2 with apeglm-shrunken log2 fold changes",
+  caption = "Thresholds: FDR < 0.05 and |log2FC| >= 1",
+  pointSize = 1.3,
+  labSize = 3,
+  col = c("#9AA0A6", "#3B6EA8", "#D1495B", "#6A4C93"),
+  colAlpha = 0.85,
+  legendPosition = "right",
+  drawConnectors = TRUE,
+  widthConnectors = 0.4
+)
+
+volcano_plot
+
+ggsave(
+  filename = here::here("figures", "phase5_volcano_deseq2.png"),
+  plot = volcano_plot,
+  width = 9,
+  height = 7,
+  dpi = 300
+)
+```
+
+## MA Plot
+
+```{r ma-plot}
+plotMA(
+  res_shrunk,
+  alpha = 0.05,
+  ylim = c(-6, 6),
+  main = "MA plot: COVID-19 vs healthy"
+)
+
+png(
+  filename = here::here("figures", "phase5_ma_plot_deseq2.png"),
+  width = 2400,
+  height = 1800,
+  res = 300
+)
+plotMA(
+  res_shrunk,
+  alpha = 0.05,
+  ylim = c(-6, 6),
+  main = "MA plot: COVID-19 vs healthy"
+)
+dev.off()
+```
+
+## Heatmap of Top 50 DE Genes
+
+```{r heatmap}
+top_50_genes <- de_results |>
+  filter(!is.na(padj), significant_fdr_05) |>
+  arrange(padj, desc(abs(shrunken_log2_fold_change))) |>
+  slice_head(n = 50)
+
+vst_matrix <- assay(vsd)
+heatmap_matrix <- vst_matrix[top_50_genes$ensembl_id, , drop = FALSE]
+
+row_labels <- top_50_genes$display_label
+row_labels[duplicated(row_labels)] <- top_50_genes$ensembl_id_clean[duplicated(row_labels)]
+rownames(heatmap_matrix) <- row_labels
+
+sample_annotation <- as.data.frame(colData(dds_de)) |>
+  tibble::rownames_to_column("sample_id") |>
+  select(sample_id, condition, severity, gender) |>
+  tibble::column_to_rownames("sample_id")
+
+annotation_colors <- list(
+  condition = c(healthy = "#2A9D8F", covid19 = "#D1495B"),
+  gender = c(F = "#8E7CC3", M = "#6FA8DC")
+)
+
+pheatmap(
+  heatmap_matrix,
+  scale = "row",
+  annotation_col = sample_annotation,
+  annotation_colors = annotation_colors,
+  show_colnames = FALSE,
+  fontsize_row = 6,
+  main = "Top 50 DE genes by adjusted p-value"
+)
+
+png(
+  filename = here::here("figures", "phase5_top50_de_heatmap.png"),
+  width = 2400,
+  height = 2600,
+  res = 300
+)
+pheatmap(
+  heatmap_matrix,
+  scale = "row",
+  annotation_col = sample_annotation,
+  annotation_colors = annotation_colors,
+  show_colnames = FALSE,
+  fontsize_row = 6,
+  main = "Top 50 DE genes by adjusted p-value"
+)
+dev.off()
+```
+
+## Individual Gene Plots
+
+```{r select-genes}
+selected_genes <- bind_rows(
+  de_results |>
+    filter(direction == "up_in_covid19", significant_fdr_05_lfc_1) |>
+    arrange(padj, desc(shrunken_log2_fold_change)) |>
+    slice_head(n = 3),
+  de_results |>
+    filter(direction == "down_in_covid19", significant_fdr_05_lfc_1) |>
+    arrange(padj, shrunken_log2_fold_change) |>
+    slice_head(n = 3)
+) |>
+  distinct(ensembl_id, .keep_all = TRUE)
+
+selected_genes |>
+  select(display_label, ensembl_id, gene_name, shrunken_log2_fold_change, padj, direction) |>
+  knitr::kable(digits = 4)
+```
+
+```{r gene-count-plots}
+normalized_counts <- counts(dds_de, normalized = TRUE)
+
+gene_plot_data <- normalized_counts[selected_genes$ensembl_id, , drop = FALSE] |>
+  as.data.frame() |>
+  tibble::rownames_to_column("ensembl_id") |>
+  tidyr::pivot_longer(
+    cols = -ensembl_id,
+    names_to = "sample_id",
+    values_to = "normalized_count"
+  ) |>
+  left_join(
+    selected_genes |> select(ensembl_id, display_label, direction),
+    by = "ensembl_id"
+  ) |>
+  left_join(
+    as.data.frame(colData(dds_de)) |>
+      tibble::rownames_to_column("sample_id") |>
+      select(sample_id, condition, severity, gender),
+    by = "sample_id"
+  ) |>
+  mutate(
+    condition = factor(condition, levels = c("healthy", "covid19")),
+    display_label = forcats::fct_reorder(display_label, normalized_count, .fun = median)
+  )
+
+gene_count_plot <- ggplot(gene_plot_data, aes(x = condition, y = log10(normalized_count + 1), fill = condition)) +
+  geom_boxplot(width = 0.55, outlier.shape = NA, alpha = 0.75) +
+  geom_jitter(aes(shape = gender), width = 0.12, size = 1.9, alpha = 0.8) +
+  facet_wrap(~ display_label, scales = "free_y", ncol = 3) +
+  scale_fill_manual(values = c(healthy = "#2A9D8F", covid19 = "#D1495B")) +
+  labs(
+    x = NULL,
+    y = "log10(normalized count + 1)",
+    fill = "Condition",
+    shape = "Gender",
+    title = "Normalized counts for selected DE genes"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+
+gene_count_plot
+
+ggsave(
+  filename = here::here("figures", "phase5_selected_gene_counts.png"),
+  plot = gene_count_plot,
+  width = 10,
+  height = 7,
+  dpi = 300
+)
+```
+
+## Save Visualization Inputs
+
+```{r save-inputs}
+readr::write_csv(
+  selected_genes,
+  here::here("results", "phase5_selected_genes_for_plots.csv")
+)
+
+readr::write_csv(
+  top_50_genes,
+  here::here("results", "phase5_top50_heatmap_genes.csv")
+)
+
+tibble(
+  figure = c(
+    "phase5_volcano_deseq2.png",
+    "phase5_ma_plot_deseq2.png",
+    "phase5_top50_de_heatmap.png",
+    "phase5_selected_gene_counts.png"
+  ),
+  purpose = c(
+    "Global significance vs effect-size view",
+    "Mean-expression vs log2 fold-change diagnostic",
+    "Sample-level expression pattern for top DE genes",
+    "Condition-level normalized counts for selected genes"
+  )
+) |>
+  knitr::kable()
+```
+
+## Phase 5 Summary
+
+The figures show a large transcriptional shift between acute COVID-19 PBMC samples and healthy controls. The volcano plot and MA plot summarize genome-wide signal, while the heatmap and individual gene plots show that top DE genes separate samples largely by condition.
