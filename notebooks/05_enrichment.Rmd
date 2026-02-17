@@ -1,0 +1,438 @@
+---
+title: "05 Pathway Enrichment and Biological Interpretation"
+subtitle: "GO, KEGG, and GSEA-style analysis of DESeq2 results"
+author: "Zaeem"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    theme: cosmo
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 8,
+  fig.height = 6,
+  dpi = 150
+)
+
+set.seed(2026)
+options(stringsAsFactors = FALSE)
+```
+
+## Purpose
+
+This notebook moves from individual differentially expressed genes to biological interpretation.
+
+It uses:
+
+- GO Biological Process enrichment for up- and down-regulated gene sets
+- KEGG pathway enrichment for up- and down-regulated gene sets
+- GO GSEA on a ranked list of all tested genes
+- pathway visualizations using `clusterProfiler` and `enrichplot`
+
+## Packages
+
+```{r packages}
+required_packages <- c(
+  "clusterProfiler",
+  "dplyr",
+  "enrichplot",
+  "ggplot2",
+  "here",
+  "knitr",
+  "org.Hs.eg.db",
+  "readr",
+  "stringr",
+  "tibble",
+  "tidyr"
+)
+
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing_packages) > 0) {
+  stop(
+    "Missing required packages: ",
+    paste(missing_packages, collapse = ", "),
+    ". Run source('scripts/install_packages.R') from the project root."
+  )
+}
+
+library(clusterProfiler)
+library(dplyr)
+library(enrichplot)
+library(ggplot2)
+library(here)
+library(knitr)
+library(org.Hs.eg.db)
+library(readr)
+library(stringr)
+library(tibble)
+library(tidyr)
+```
+
+```{r helpers}
+has_enrichment_results <- function(x) {
+  !is.null(x) && inherits(x, "enrichResult") && nrow(as.data.frame(x)) > 0
+}
+
+has_gsea_results <- function(x) {
+  !is.null(x) && inherits(x, "gseaResult") && nrow(as.data.frame(x)) > 0
+}
+
+save_plot_if_possible <- function(plot, filename, width = 8, height = 6) {
+  if (inherits(plot, c("ggplot", "ggraph"))) {
+    ggsave(filename = filename, plot = plot, width = width, height = height, dpi = 300)
+  }
+}
+
+empty_plot <- function(title, subtitle = "No enriched terms passed the selected threshold.") {
+  ggplot() +
+    annotate("text", x = 0, y = 0, label = subtitle, size = 4) +
+    labs(title = title) +
+    theme_void(base_size = 12)
+}
+```
+
+```{r paths}
+figures_dir <- here::here("figures")
+results_dir <- here::here("results")
+
+dir.create(figures_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(results_dir, recursive = TRUE, showWarnings = FALSE)
+
+de_results_file <- here::here("results", "phase4_deseq2_all_results.csv")
+
+if (!file.exists(de_results_file)) {
+  stop("Phase 4 DESeq2 results are missing. Render notebooks/03_de_analysis.Rmd first.")
+}
+```
+
+## Load DESeq2 Results
+
+```{r load-results}
+de_results <- readr::read_csv(de_results_file, show_col_types = FALSE) |>
+  mutate(
+    entrez_id = as.character(entrez_id),
+    display_label = if_else(!is.na(symbol) & symbol != "", symbol, ensembl_id_clean)
+  )
+
+analysis_universe <- de_results |>
+  filter(!is.na(entrez_id), !is.na(padj)) |>
+  distinct(entrez_id) |>
+  pull(entrez_id)
+
+up_genes <- de_results |>
+  filter(significant_fdr_05_lfc_1, shrunken_log2_fold_change > 0, !is.na(entrez_id)) |>
+  distinct(entrez_id) |>
+  pull(entrez_id)
+
+down_genes <- de_results |>
+  filter(significant_fdr_05_lfc_1, shrunken_log2_fold_change < 0, !is.na(entrez_id)) |>
+  distinct(entrez_id) |>
+  pull(entrez_id)
+
+tibble(
+  set = c("analysis universe", "up in COVID-19", "down in COVID-19"),
+  entrez_genes = c(length(analysis_universe), length(up_genes), length(down_genes))
+) |>
+  knitr::kable()
+```
+
+## GO Biological Process Enrichment
+
+```{r go-enrichment}
+ego_up <- enrichGO(
+  gene = up_genes,
+  universe = analysis_universe,
+  OrgDb = org.Hs.eg.db,
+  keyType = "ENTREZID",
+  ont = "BP",
+  pAdjustMethod = "BH",
+  pvalueCutoff = 0.05,
+  qvalueCutoff = 0.2,
+  readable = TRUE
+)
+
+ego_down <- enrichGO(
+  gene = down_genes,
+  universe = analysis_universe,
+  OrgDb = org.Hs.eg.db,
+  keyType = "ENTREZID",
+  ont = "BP",
+  pAdjustMethod = "BH",
+  pvalueCutoff = 0.05,
+  qvalueCutoff = 0.2,
+  readable = TRUE
+)
+
+tibble(
+  comparison = c("Up in COVID-19", "Down in COVID-19"),
+  enriched_terms = c(nrow(as.data.frame(ego_up)), nrow(as.data.frame(ego_down)))
+) |>
+  knitr::kable()
+```
+
+```{r go-tables}
+as.data.frame(ego_up) |>
+  as_tibble() |>
+  slice_head(n = 12) |>
+  dplyr::select(ID, Description, GeneRatio, BgRatio, p.adjust, qvalue, Count) |>
+  knitr::kable(digits = 4)
+
+as.data.frame(ego_down) |>
+  as_tibble() |>
+  slice_head(n = 12) |>
+  dplyr::select(ID, Description, GeneRatio, BgRatio, p.adjust, qvalue, Count) |>
+  knitr::kable(digits = 4)
+```
+
+```{r go-dotplots}
+go_up_dotplot <- if (has_enrichment_results(ego_up)) {
+  dotplot(ego_up, showCategory = 15, title = "GO BP enrichment: up in COVID-19")
+} else {
+  empty_plot("GO BP enrichment: up in COVID-19")
+}
+
+go_down_dotplot <- if (has_enrichment_results(ego_down)) {
+  dotplot(ego_down, showCategory = 15, title = "GO BP enrichment: down in COVID-19")
+} else {
+  empty_plot("GO BP enrichment: down in COVID-19")
+}
+
+go_up_dotplot
+go_down_dotplot
+
+save_plot_if_possible(go_up_dotplot, here::here("figures", "phase6_go_up_dotplot.png"), width = 9, height = 6)
+save_plot_if_possible(go_down_dotplot, here::here("figures", "phase6_go_down_dotplot.png"), width = 9, height = 6)
+```
+
+## KEGG Pathway Enrichment
+
+```{r kegg-enrichment}
+ekegg_up <- tryCatch(
+  enrichKEGG(
+    gene = up_genes,
+    universe = analysis_universe,
+    organism = "hsa",
+    pvalueCutoff = 0.05,
+    pAdjustMethod = "BH",
+    qvalueCutoff = 0.2
+  ),
+  error = function(e) {
+    message("KEGG enrichment failed: ", conditionMessage(e))
+    NULL
+  }
+)
+
+ekegg_down <- tryCatch(
+  enrichKEGG(
+    gene = down_genes,
+    universe = analysis_universe,
+    organism = "hsa",
+    pvalueCutoff = 0.05,
+    pAdjustMethod = "BH",
+    qvalueCutoff = 0.2
+  ),
+  error = function(e) {
+    message("KEGG enrichment failed: ", conditionMessage(e))
+    NULL
+  }
+)
+
+tibble(
+  comparison = c("Up in COVID-19", "Down in COVID-19"),
+  enriched_terms = c(
+    if (is.null(ekegg_up)) NA_integer_ else nrow(as.data.frame(ekegg_up)),
+    if (is.null(ekegg_down)) NA_integer_ else nrow(as.data.frame(ekegg_down))
+  )
+) |>
+  knitr::kable()
+```
+
+```{r kegg-dotplots}
+kegg_up_dotplot <- if (has_enrichment_results(ekegg_up)) {
+  dotplot(ekegg_up, showCategory = 12, title = "KEGG enrichment: up in COVID-19")
+} else {
+  empty_plot("KEGG enrichment: up in COVID-19")
+}
+
+kegg_down_dotplot <- if (has_enrichment_results(ekegg_down)) {
+  dotplot(ekegg_down, showCategory = 12, title = "KEGG enrichment: down in COVID-19")
+} else {
+  empty_plot("KEGG enrichment: down in COVID-19")
+}
+
+kegg_up_dotplot
+kegg_down_dotplot
+
+save_plot_if_possible(kegg_up_dotplot, here::here("figures", "phase6_kegg_up_dotplot.png"), width = 9, height = 6)
+save_plot_if_possible(kegg_down_dotplot, here::here("figures", "phase6_kegg_down_dotplot.png"), width = 9, height = 6)
+```
+
+## GSEA-Style Ranked GO Analysis
+
+```{r ranked-list}
+ranked_gene_tbl <- de_results |>
+  filter(!is.na(entrez_id), !is.na(shrunken_log2_fold_change)) |>
+  arrange(desc(abs(shrunken_log2_fold_change))) |>
+  distinct(entrez_id, .keep_all = TRUE) |>
+  mutate(rank_score = shrunken_log2_fold_change) |>
+  arrange(desc(rank_score))
+
+gene_rank <- ranked_gene_tbl$rank_score
+names(gene_rank) <- ranked_gene_tbl$entrez_id
+gene_rank <- sort(gene_rank, decreasing = TRUE)
+
+tibble(
+  ranked_genes = length(gene_rank),
+  max_rank_score = max(gene_rank),
+  min_rank_score = min(gene_rank)
+) |>
+  knitr::kable(digits = 3)
+```
+
+```{r gsea-go}
+gsea_go <- tryCatch(
+  gseGO(
+    geneList = gene_rank,
+    OrgDb = org.Hs.eg.db,
+    keyType = "ENTREZID",
+    ont = "BP",
+    minGSSize = 10,
+    maxGSSize = 500,
+    pvalueCutoff = 0.05,
+    pAdjustMethod = "BH",
+    verbose = FALSE
+  ),
+  error = function(e) {
+    message("GO GSEA failed: ", conditionMessage(e))
+    NULL
+  }
+)
+
+if (has_gsea_results(gsea_go)) {
+  gsea_go <- setReadable(gsea_go, OrgDb = org.Hs.eg.db, keyType = "ENTREZID")
+}
+
+tibble(
+  analysis = "GO BP GSEA",
+  enriched_terms = if (is.null(gsea_go)) NA_integer_ else nrow(as.data.frame(gsea_go))
+) |>
+  knitr::kable()
+```
+
+```{r gsea-plot}
+gsea_dotplot <- if (has_gsea_results(gsea_go)) {
+  dotplot(gsea_go, showCategory = 15, split = ".sign") +
+    facet_grid(. ~ .sign) +
+    labs(title = "GO BP GSEA: ranked by shrunken log2 fold change")
+} else {
+  empty_plot("GO BP GSEA")
+}
+
+gsea_dotplot
+
+save_plot_if_possible(gsea_dotplot, here::here("figures", "phase6_gsea_go_dotplot.png"), width = 10, height = 6)
+```
+
+## Network-Style Enrichment Views
+
+```{r network-plots}
+fold_change_by_entrez <- de_results |>
+  filter(!is.na(entrez_id), !is.na(shrunken_log2_fold_change)) |>
+  arrange(desc(abs(shrunken_log2_fold_change))) |>
+  distinct(entrez_id, .keep_all = TRUE) |>
+  dplyr::select(entrez_id, shrunken_log2_fold_change)
+
+fold_change <- fold_change_by_entrez$shrunken_log2_fold_change
+names(fold_change) <- fold_change_by_entrez$entrez_id
+
+go_cnet_plot <- tryCatch(
+  {
+    if (has_enrichment_results(ego_up)) {
+      cnetplot(ego_up, showCategory = 5, foldChange = fold_change, circular = FALSE, colorEdge = TRUE) +
+        labs(title = "Gene-concept network: up-regulated GO terms")
+    } else {
+      empty_plot("Gene-concept network")
+    }
+  },
+  error = function(e) empty_plot("Gene-concept network", conditionMessage(e))
+)
+
+go_emap_plot <- tryCatch(
+  {
+    if (has_enrichment_results(ego_up)) {
+      ego_up_sim <- pairwise_termsim(ego_up)
+      emapplot(ego_up_sim, showCategory = 20) +
+        labs(title = "GO term similarity map: up-regulated genes")
+    } else {
+      empty_plot("GO term similarity map")
+    }
+  },
+  error = function(e) empty_plot("GO term similarity map", conditionMessage(e))
+)
+
+go_cnet_plot
+go_emap_plot
+
+save_plot_if_possible(go_cnet_plot, here::here("figures", "phase6_go_cnetplot.png"), width = 10, height = 8)
+save_plot_if_possible(go_emap_plot, here::here("figures", "phase6_go_emapplot.png"), width = 10, height = 8)
+```
+
+## Save Enrichment Outputs
+
+```{r save-results}
+write_enrichment <- function(x, filename) {
+  if (is.null(x)) {
+    readr::write_csv(tibble(), filename)
+  } else {
+    readr::write_csv(as.data.frame(x) |> as_tibble(), filename)
+  }
+}
+
+write_enrichment(ego_up, here::here("results", "phase6_go_bp_up.csv"))
+write_enrichment(ego_down, here::here("results", "phase6_go_bp_down.csv"))
+write_enrichment(ekegg_up, here::here("results", "phase6_kegg_up.csv"))
+write_enrichment(ekegg_down, here::here("results", "phase6_kegg_down.csv"))
+write_enrichment(gsea_go, here::here("results", "phase6_gsea_go_bp.csv"))
+
+saveRDS(ego_up, here::here("data", "processed", "phase6_go_bp_up.rds"))
+saveRDS(ego_down, here::here("data", "processed", "phase6_go_bp_down.rds"))
+saveRDS(ekegg_up, here::here("data", "processed", "phase6_kegg_up.rds"))
+saveRDS(ekegg_down, here::here("data", "processed", "phase6_kegg_down.rds"))
+saveRDS(gsea_go, here::here("data", "processed", "phase6_gsea_go_bp.rds"))
+
+tibble(
+  output = c(
+    "phase6_go_bp_up.csv",
+    "phase6_go_bp_down.csv",
+    "phase6_kegg_up.csv",
+    "phase6_kegg_down.csv",
+    "phase6_gsea_go_bp.csv"
+  ),
+  rows = c(
+    nrow(as.data.frame(ego_up)),
+    nrow(as.data.frame(ego_down)),
+    if (is.null(ekegg_up)) NA_integer_ else nrow(as.data.frame(ekegg_up)),
+    if (is.null(ekegg_down)) NA_integer_ else nrow(as.data.frame(ekegg_down)),
+    if (is.null(gsea_go)) NA_integer_ else nrow(as.data.frame(gsea_go))
+  )
+) |>
+  knitr::kable()
+```
+
+## Biological Interpretation
+
+The strongest up-regulated signals in acute COVID-19 PBMCs are expected to involve antiviral and inflammatory immune programs. Enrichment terms related to interferon signaling, cytokine response, innate immune activation, leukocyte activation, and antigen processing would be consistent with systemic immune activation during acute viral infection. This is the kind of pathway-level story that matters more than any single gene: many genes move together in coherent immune modules.
+
+Down-regulated enrichment can be just as informative. If the down-regulated set contains pathways related to lymphocyte activation, translation, ribosomal function, mitochondrial metabolism, or homeostatic immune processes, that may reflect immune-cell compositional shifts, exhaustion-like biology, or altered PBMC state during acute disease. These interpretations should be treated carefully because bulk PBMC RNA-seq mixes expression changes within cells and changes in cell-type proportions.
+
+Overall, the enrichment analysis turns the DESeq2 table into a biological hypothesis: acute COVID-19 PBMC transcriptomes show coordinated immune activation and disease-state remodeling. The final report should compare the leading pathways here with the original GSE152418 publication and state where the independent reanalysis agrees or differs.
