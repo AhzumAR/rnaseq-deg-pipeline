@@ -22,45 +22,38 @@ Sources:
 - GEO accession: <https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE152418>
 - Publication: <https://pubmed.ncbi.nlm.nih.gov/32788292/>
 
-## Key Findings
+## Results Snapshot
 
-After filtering low-count genes, 36,885 genes were tested. DESeq2 identified:
+The pipeline filters low-count genes, runs DESeq2 with shrunken log2 fold
+changes, annotates genes, performs GO/KEGG enrichment, and compares the primary
+result against edgeR and limma-voom.
 
-- 9,880 genes at FDR < 0.05
-- 4,216 genes at FDR < 0.05 and |shrunken log2FC| >= 1
-- 6,794 genes up-regulated in COVID-19 at FDR < 0.05
-- 3,086 genes down-regulated in COVID-19 at FDR < 0.05
+| Output | Result |
+|:---|---:|
+| Genes tested after filtering | 36,885 |
+| DESeq2 genes at FDR < 0.05 | 9,880 |
+| DESeq2 genes at FDR < 0.05 and `abs(log2FC) >= 1` | 4,216 |
+| Up-regulated in acute COVID-19 at FDR < 0.05 | 6,794 |
+| Down-regulated in acute COVID-19 at FDR < 0.05 | 3,086 |
+| Shared DE genes across DESeq2, edgeR, and limma-voom | 3,837 |
 
-Pathway enrichment highlighted immune and host-response biology, including humoral immune response, B-cell mediated immunity, antimicrobial response, cytokine/immune regulation, and related KEGG immune pathways.
+The strongest biological signal is immune and host-response activation in acute
+COVID-19 PBMCs, including humoral immune response, B-cell mediated immunity,
+antimicrobial response, cytokine/immune regulation, and related KEGG immune
+pathways.
 
-Method comparison supported the main signal:
+## Selected Outputs
 
-- DESeq2 thresholded genes: 4,216
-- edgeR thresholded genes: 5,997
-- limma-voom thresholded genes: 5,412
-- shared by all three methods: 3,837
+The README includes representative outputs for quick review. The full
+reproducible analysis is in `notebooks/final_report.Rmd`, which renders to
+`reports/final_report.html`.
 
-## Key Figures
-
-### PCA QC
-
-![PCA of VST counts](figures/phase3_pca_condition.png)
-
-### DESeq2 Volcano Plot
-
-![DESeq2 volcano plot](figures/phase5_volcano_deseq2.png)
-
-### Selected Gene Counts
-
-![Selected gene normalized counts](figures/phase5_selected_gene_counts.png)
-
-### GO Enrichment
-
-![GO enrichment dotplot](figures/phase6_go_up_dotplot.png)
-
-### Method Comparison
-
-![Method overlap Venn diagram](figures/phase7_method_overlap_venn.png)
+| QC and differential expression | Enrichment and validation |
+|:---:|:---:|
+| ![PCA of VST counts](figures/phase3_pca_condition.png) | ![DESeq2 volcano plot](figures/phase5_volcano_deseq2.png) |
+| PCA separates most acute COVID-19 and healthy control samples after variance-stabilizing transformation. | DESeq2 identifies broad expression shifts, with top genes labeled on the volcano plot. |
+| ![GO enrichment dotplot](figures/phase6_go_up_dotplot.png) | ![Method overlap Venn diagram](figures/phase7_method_overlap_venn.png) |
+| GO enrichment summarizes the immune pathways represented among up-regulated genes. | The primary signal is robust across DESeq2, edgeR, and limma-voom. |
 
 ## Reproducibility
 
