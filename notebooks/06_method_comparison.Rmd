@@ -1,0 +1,442 @@
+---
+title: "06 Method Comparison"
+subtitle: "DESeq2 vs edgeR vs limma-voom"
+author: "Zaeem"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    theme: cosmo
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 8,
+  fig.height = 6,
+  dpi = 150
+)
+
+set.seed(2026)
+options(stringsAsFactors = FALSE)
+```
+
+## Purpose
+
+This notebook compares the primary DESeq2 analysis with two common RNA-seq differential expression alternatives:
+
+- **edgeR**, another negative-binomial count model
+- **limma-voom**, a precision-weighted linear modeling approach on log-counts
+
+DESeq2 remains the primary result. The goal here is methodological awareness: do the strongest signals remain stable when the modeling framework changes?
+
+## Packages
+
+```{r packages}
+required_packages <- c(
+  "dplyr",
+  "edgeR",
+  "ggplot2",
+  "here",
+  "knitr",
+  "limma",
+  "readr",
+  "tibble",
+  "tidyr",
+  "UpSetR",
+  "VennDiagram"
+)
+
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing_packages) > 0) {
+  stop(
+    "Missing required packages: ",
+    paste(missing_packages, collapse = ", "),
+    ". Run source('scripts/install_packages.R') from the project root."
+  )
+}
+
+library(dplyr)
+library(edgeR)
+library(ggplot2)
+library(here)
+library(knitr)
+library(limma)
+library(readr)
+library(tibble)
+library(tidyr)
+library(UpSetR)
+library(VennDiagram)
+```
+
+```{r paths}
+figures_dir <- here::here("figures")
+results_dir <- here::here("results")
+processed_dir <- here::here("data", "processed")
+
+dir.create(figures_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(results_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(processed_dir, recursive = TRUE, showWarnings = FALSE)
+
+counts_file <- here::here("data", "processed", "filtered_count_matrix_primary.rds")
+metadata_file <- here::here("data", "processed", "sample_metadata_primary.csv")
+deseq_results_file <- here::here("results", "phase4_deseq2_all_results.csv")
+
+required_inputs <- c(counts_file, metadata_file, deseq_results_file)
+
+if (!all(file.exists(required_inputs))) {
+  stop("Required Phase 3/4 inputs are missing. Render notebooks/02_qc.Rmd and notebooks/03_de_analysis.Rmd first.")
+}
+```
+
+## Load Inputs
+
+```{r load-inputs}
+count_matrix <- readRDS(counts_file)
+sample_metadata <- readr::read_csv(metadata_file, show_col_types = FALSE) |>
+  mutate(condition = factor(condition, levels = c("healthy", "covid19"))) |>
+  arrange(match(sample_id, colnames(count_matrix)))
+
+stopifnot(identical(sample_metadata$sample_id, colnames(count_matrix)))
+
+deseq_results <- readr::read_csv(deseq_results_file, show_col_types = FALSE) |>
+  mutate(method = "DESeq2")
+
+annotation_tbl <- deseq_results |>
+  select(ensembl_id, ensembl_id_clean, symbol, entrez_id, gene_name) |>
+  distinct(ensembl_id, .keep_all = TRUE)
+
+tibble(
+  samples = ncol(count_matrix),
+  genes = nrow(count_matrix),
+  healthy = sum(sample_metadata$condition == "healthy"),
+  covid19 = sum(sample_metadata$condition == "covid19")
+) |>
+  knitr::kable()
+```
+
+## edgeR Quasi-Likelihood Pipeline
+
+```{r edgeR-analysis}
+group <- sample_metadata$condition
+design <- model.matrix(~ condition, data = sample_metadata)
+
+y <- DGEList(counts = count_matrix, group = group)
+y <- calcNormFactors(y, method = "TMM")
+y <- estimateDisp(y, design = design)
+fit_edgeR <- glmQLFit(y, design = design, robust = TRUE)
+qlf_edgeR <- glmQLFTest(fit_edgeR, coef = "conditioncovid19")
+
+edgeR_results <- topTags(qlf_edgeR, n = Inf, sort.by = "none")$table |>
+  tibble::rownames_to_column("ensembl_id") |>
+  as_tibble() |>
+  left_join(annotation_tbl, by = "ensembl_id") |>
+  transmute(
+    ensembl_id,
+    ensembl_id_clean,
+    symbol,
+    entrez_id,
+    gene_name,
+    method = "edgeR",
+    log2_fold_change = logFC,
+    average_expression = logCPM,
+    statistic = F,
+    pvalue = PValue,
+    fdr = FDR
+  )
+
+edgeR_results |>
+  arrange(fdr) |>
+  slice_head(n = 10) |>
+  knitr::kable(digits = 4)
+```
+
+## limma-voom Pipeline
+
+```{r limma-voom-analysis}
+y_voom <- DGEList(counts = count_matrix, group = group)
+y_voom <- calcNormFactors(y_voom, method = "TMM")
+voom_obj <- voom(y_voom, design = design, plot = FALSE)
+fit_lm <- lmFit(voom_obj, design)
+fit_lm <- eBayes(fit_lm)
+
+limma_results <- topTable(
+  fit_lm,
+  coef = "conditioncovid19",
+  number = Inf,
+  sort.by = "none"
+) |>
+  tibble::rownames_to_column("ensembl_id") |>
+  as_tibble() |>
+  left_join(annotation_tbl, by = "ensembl_id") |>
+  transmute(
+    ensembl_id,
+    ensembl_id_clean,
+    symbol,
+    entrez_id,
+    gene_name,
+    method = "limma-voom",
+    log2_fold_change = logFC,
+    average_expression = AveExpr,
+    statistic = t,
+    pvalue = P.Value,
+    fdr = adj.P.Val
+  )
+
+limma_results |>
+  arrange(fdr) |>
+  slice_head(n = 10) |>
+  knitr::kable(digits = 4)
+```
+
+## Harmonize Method Results
+
+```{r harmonize-results}
+deseq_comparison <- deseq_results |>
+  transmute(
+    ensembl_id,
+    ensembl_id_clean,
+    symbol,
+    entrez_id,
+    gene_name,
+    method = "DESeq2",
+    log2_fold_change = shrunken_log2_fold_change,
+    average_expression = log2(baseMean + 1),
+    statistic = stat,
+    pvalue,
+    fdr = padj
+  )
+
+all_method_results <- bind_rows(
+  deseq_comparison,
+  edgeR_results,
+  limma_results
+) |>
+  mutate(
+    significant_fdr_05 = !is.na(fdr) & fdr < 0.05,
+    significant_fdr_05_abs_lfc_1 = significant_fdr_05 & abs(log2_fold_change) >= 1,
+    direction = case_when(
+      significant_fdr_05_abs_lfc_1 & log2_fold_change > 0 ~ "up_in_covid19",
+      significant_fdr_05_abs_lfc_1 & log2_fold_change < 0 ~ "down_in_covid19",
+      TRUE ~ "not_in_thresholded_set"
+    )
+  )
+
+method_summary <- all_method_results |>
+  group_by(method) |>
+  summarise(
+    tested_genes = sum(!is.na(pvalue)),
+    fdr_05 = sum(significant_fdr_05, na.rm = TRUE),
+    fdr_05_abs_lfc_1 = sum(significant_fdr_05_abs_lfc_1, na.rm = TRUE),
+    up_fdr_05_abs_lfc_1 = sum(direction == "up_in_covid19", na.rm = TRUE),
+    down_fdr_05_abs_lfc_1 = sum(direction == "down_in_covid19", na.rm = TRUE),
+    .groups = "drop"
+  )
+
+method_summary |>
+  knitr::kable()
+```
+
+```{r method-summary-plot}
+method_summary_plot <- method_summary |>
+  select(method, up_fdr_05_abs_lfc_1, down_fdr_05_abs_lfc_1) |>
+  pivot_longer(
+    cols = c(up_fdr_05_abs_lfc_1, down_fdr_05_abs_lfc_1),
+    names_to = "direction",
+    values_to = "genes"
+  ) |>
+  mutate(
+    direction = recode(
+      direction,
+      up_fdr_05_abs_lfc_1 = "Up in COVID-19",
+      down_fdr_05_abs_lfc_1 = "Down in COVID-19"
+    )
+  ) |>
+  ggplot(aes(x = method, y = genes, fill = direction)) +
+  geom_col(position = "stack", width = 0.65) +
+  scale_fill_manual(values = c("Up in COVID-19" = "#D1495B", "Down in COVID-19" = "#3B6EA8")) +
+  labs(
+    x = NULL,
+    y = "Genes",
+    fill = NULL,
+    title = "Thresholded DE genes by method",
+    subtitle = "FDR < 0.05 and |log2FC| >= 1"
+  ) +
+  theme_minimal(base_size = 12)
+
+method_summary_plot
+
+ggsave(
+  filename = here::here("figures", "phase7_method_de_counts.png"),
+  plot = method_summary_plot,
+  width = 8,
+  height = 5,
+  dpi = 300
+)
+```
+
+## Overlap of Significant Gene Sets
+
+```{r overlap-sets}
+gene_sets <- all_method_results |>
+  filter(significant_fdr_05_abs_lfc_1) |>
+  group_by(method) |>
+  summarise(genes = list(unique(ensembl_id)), .groups = "drop")
+
+sets_list <- setNames(gene_sets$genes, gene_sets$method)
+
+overlap_summary <- tibble(
+  comparison = c(
+    "DESeq2 ∩ edgeR",
+    "DESeq2 ∩ limma-voom",
+    "edgeR ∩ limma-voom",
+    "all three methods"
+  ),
+  genes = c(
+    length(intersect(sets_list[["DESeq2"]], sets_list[["edgeR"]])),
+    length(intersect(sets_list[["DESeq2"]], sets_list[["limma-voom"]])),
+    length(intersect(sets_list[["edgeR"]], sets_list[["limma-voom"]])),
+    length(Reduce(intersect, sets_list))
+  )
+)
+
+overlap_summary |>
+  knitr::kable()
+```
+
+```{r venn-plot}
+venn_plot <- VennDiagram::venn.diagram(
+  x = sets_list,
+  filename = NULL,
+  fill = c("#D1495B", "#3B6EA8", "#2A9D8F"),
+  alpha = 0.55,
+  cex = 1.2,
+  cat.cex = 1.1,
+  margin = 0.08,
+  main = "Overlap of thresholded DE genes"
+)
+
+grid::grid.draw(venn_plot)
+
+png(
+  filename = here::here("figures", "phase7_method_overlap_venn.png"),
+  width = 2200,
+  height = 2000,
+  res = 300
+)
+grid::grid.draw(venn_plot)
+dev.off()
+```
+
+```{r upset-plot}
+upset_input <- UpSetR::fromList(sets_list)
+
+UpSetR::upset(
+  upset_input,
+  sets = names(sets_list),
+  order.by = "freq",
+  mainbar.y.label = "Gene intersections",
+  sets.x.label = "Genes per method"
+)
+
+png(
+  filename = here::here("figures", "phase7_method_overlap_upset.png"),
+  width = 2400,
+  height = 1600,
+  res = 300
+)
+UpSetR::upset(
+  upset_input,
+  sets = names(sets_list),
+  order.by = "freq",
+  mainbar.y.label = "Gene intersections",
+  sets.x.label = "Genes per method"
+)
+dev.off()
+```
+
+## Effect Size Agreement
+
+```{r effect-size-correlation}
+wide_lfc <- all_method_results |>
+  select(ensembl_id, method, log2_fold_change) |>
+  pivot_wider(names_from = method, values_from = log2_fold_change)
+
+method_cor <- wide_lfc |>
+  select(-ensembl_id) |>
+  cor(use = "pairwise.complete.obs", method = "spearman") |>
+  as.data.frame() |>
+  tibble::rownames_to_column("method")
+
+method_cor |>
+  knitr::kable(digits = 3)
+```
+
+```{r lfc-scatter}
+lfc_scatter <- wide_lfc |>
+  ggplot(aes(x = DESeq2, y = edgeR)) +
+  geom_point(alpha = 0.25, size = 0.7, color = "#3B6EA8") +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  coord_cartesian(xlim = c(-6, 6), ylim = c(-6, 6)) +
+  labs(
+    x = "DESeq2 shrunken log2FC",
+    y = "edgeR log2FC",
+    title = "Effect-size agreement: DESeq2 vs edgeR"
+  ) +
+  theme_minimal(base_size = 12)
+
+lfc_scatter
+
+ggsave(
+  filename = here::here("figures", "phase7_deseq2_edger_lfc_scatter.png"),
+  plot = lfc_scatter,
+  width = 6,
+  height = 6,
+  dpi = 300
+)
+```
+
+## Save Method Comparison Outputs
+
+```{r save-results}
+readr::write_csv(edgeR_results, here::here("results", "phase7_edger_all_results.csv"))
+readr::write_csv(limma_results, here::here("results", "phase7_limma_voom_all_results.csv"))
+readr::write_csv(all_method_results, here::here("results", "phase7_all_method_results.csv"))
+readr::write_csv(method_summary, here::here("results", "phase7_method_summary.csv"))
+readr::write_csv(overlap_summary, here::here("results", "phase7_method_overlap_summary.csv"))
+readr::write_csv(method_cor, here::here("results", "phase7_method_lfc_spearman_correlation.csv"))
+
+saveRDS(fit_edgeR, here::here("data", "processed", "phase7_edger_fit.rds"))
+saveRDS(fit_lm, here::here("data", "processed", "phase7_limma_voom_fit.rds"))
+
+tibble(
+  output = c(
+    "phase7_edger_all_results.csv",
+    "phase7_limma_voom_all_results.csv",
+    "phase7_all_method_results.csv",
+    "phase7_method_summary.csv",
+    "phase7_method_overlap_summary.csv"
+  ),
+  purpose = c(
+    "edgeR full result table",
+    "limma-voom full result table",
+    "Long-format results for all three methods",
+    "DE gene counts by method",
+    "Pairwise and three-way thresholded gene overlap"
+  )
+) |>
+  knitr::kable()
+```
+
+## Interpretation
+
+The three methods are expected to agree strongly on the broad direction of effect for high-signal genes, but not perfectly on thresholded gene lists. DESeq2, edgeR, and limma-voom differ in normalization details, dispersion or mean-variance modeling, shrinkage behavior, and test statistics. Genes near the FDR or fold-change thresholds can move in or out of a method-specific significant set even when the overall biological signal is stable.
+
+For this project, the important admissions-facing point is that the main biological interpretation should be supported by multiple modeling strategies. DESeq2 remains the primary method because it is widely used for bulk RNA-seq count data and integrates cleanly with shrinkage and downstream visualization. edgeR and limma-voom provide useful validation that the observed COVID-19 immune transcriptional signal is not an artifact of one package.
