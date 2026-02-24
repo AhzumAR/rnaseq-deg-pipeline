@@ -1,0 +1,218 @@
+---
+title: "RNA-seq Differential Expression Pipeline"
+subtitle: "GSE152418 PBMC transcriptomic response in acute COVID-19"
+author: "Zaeem"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    theme: cosmo
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 9,
+  fig.height = 6,
+  dpi = 150
+)
+
+options(stringsAsFactors = FALSE)
+```
+
+```{r packages}
+required_packages <- c(
+  "dplyr",
+  "ggplot2",
+  "here",
+  "knitr",
+  "readr",
+  "tibble",
+  "tidyr"
+)
+
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing_packages) > 0) {
+  stop(
+    "Missing required packages: ",
+    paste(missing_packages, collapse = ", "),
+    ". Run source('scripts/install_packages.R') from the project root."
+  )
+}
+
+library(dplyr)
+library(ggplot2)
+library(here)
+library(knitr)
+library(readr)
+library(tibble)
+library(tidyr)
+```
+
+```{r load-results}
+de_results <- readr::read_csv(here::here("results", "phase4_deseq2_all_results.csv"), show_col_types = FALSE)
+de_summary <- readr::read_csv(here::here("results", "phase4_deseq2_summary.csv"), show_col_types = FALSE)
+method_summary <- readr::read_csv(here::here("results", "phase7_method_summary.csv"), show_col_types = FALSE)
+method_overlap <- readr::read_csv(here::here("results", "phase7_method_overlap_summary.csv"), show_col_types = FALSE)
+go_up <- readr::read_csv(here::here("results", "phase6_go_bp_up.csv"), show_col_types = FALSE)
+go_down <- readr::read_csv(here::here("results", "phase6_go_bp_down.csv"), show_col_types = FALSE)
+kegg_up <- readr::read_csv(here::here("results", "phase6_kegg_up.csv"), show_col_types = FALSE)
+
+include_figure <- function(path, caption) {
+  full_path <- here::here(path)
+  if (!file.exists(full_path)) {
+    stop("Missing figure: ", path, ". Render the phase notebooks first.")
+  }
+  knitr::include_graphics(full_path)
+}
+```
+
+## Executive Summary
+
+This project reanalyzes **GSE152418**, a public human PBMC bulk RNA-seq dataset, to identify transcriptional differences between acute COVID-19 samples and healthy controls. The final primary analysis includes **16 acute COVID-19 samples** and **17 healthy controls**. One convalescent sample is retained in metadata but excluded from the main two-group contrast.
+
+The pipeline uses GEOquery for data acquisition, DESeq2 for differential expression, clusterProfiler for pathway enrichment, and edgeR/limma-voom for method comparison. All paths are portable through `here`, and package versions are locked with `renv`.
+
+## Dataset and Design
+
+```{r dataset-table}
+tibble(
+  item = c(
+    "GEO accession",
+    "Assay",
+    "Cell type",
+    "Primary contrast",
+    "Primary samples",
+    "Model"
+  ),
+  value = c(
+    "GSE152418",
+    "Bulk RNA-seq",
+    "PBMC",
+    "acute COVID-19 vs healthy",
+    "16 COVID-19, 17 healthy",
+    "~ condition"
+  )
+) |>
+  knitr::kable()
+```
+
+The raw count matrix contains 60,683 genes across 34 samples. After excluding the single convalescent sample and filtering low-count genes, 36,885 genes were carried into modeling.
+
+## Quality Control
+
+The PCA plot of variance-stabilized counts shows clear condition-related structure. One ICU COVID-19 sample was flagged by a conservative PC2 rule, but its library size and size factor were within the observed range, so all 33 primary-analysis samples were retained.
+
+```{r pca-figure, fig.cap="PCA of variance-stabilized counts."}
+include_figure("figures/phase3_pca_condition.png", "PCA of variance-stabilized counts.")
+```
+
+## Differential Expression
+
+DESeq2 identified broad transcriptional differences between acute COVID-19 and healthy PBMC samples.
+
+```{r de-summary-table}
+tibble(
+  metric = c(
+    "Genes tested",
+    "FDR < 0.05",
+    "FDR < 0.05 and |log2FC| >= 1",
+    "Up-regulated in COVID-19 at FDR < 0.05",
+    "Down-regulated in COVID-19 at FDR < 0.05"
+  ),
+  value = c(
+    sum(!is.na(de_results$pvalue)),
+    sum(de_results$significant_fdr_05, na.rm = TRUE),
+    sum(de_results$significant_fdr_05_lfc_1, na.rm = TRUE),
+    sum(de_results$direction == "up_in_covid19", na.rm = TRUE),
+    sum(de_results$direction == "down_in_covid19", na.rm = TRUE)
+  )
+) |>
+  knitr::kable()
+```
+
+```{r volcano-figure, fig.cap="DESeq2 volcano plot with apeglm-shrunken log2 fold changes."}
+include_figure("figures/phase5_volcano_deseq2.png", "DESeq2 volcano plot.")
+```
+
+```{r selected-genes-figure, fig.cap="Normalized counts for selected high-confidence DE genes."}
+include_figure("figures/phase5_selected_gene_counts.png", "Selected gene normalized counts.")
+```
+
+## Pathway Enrichment
+
+GO Biological Process and KEGG enrichment analyses show coordinated immune pathway changes. The up-regulated gene set is enriched for immune and host-defense processes, including humoral immune response, B-cell mediated immunity, antimicrobial response, and regulation of immune/system processes.
+
+```{r go-up-table}
+go_up |>
+  slice_head(n = 10) |>
+  select(Description, GeneRatio, BgRatio, p.adjust, Count) |>
+  knitr::kable(digits = 4)
+```
+
+```{r go-figure, fig.cap="GO Biological Process enrichment for genes up-regulated in COVID-19."}
+include_figure("figures/phase6_go_up_dotplot.png", "GO enrichment dotplot.")
+```
+
+```{r kegg-table}
+kegg_up |>
+  slice_head(n = 10) |>
+  select(Description, GeneRatio, BgRatio, p.adjust, Count) |>
+  knitr::kable(digits = 4)
+```
+
+Because this is bulk PBMC data, pathway changes should be interpreted as a mixture of within-cell transcriptional regulation and shifts in immune-cell composition.
+
+## Method Comparison
+
+The main signal is robust across DESeq2, edgeR, and limma-voom. The three methods differ in modeling assumptions, so exact thresholded gene lists are not expected to match perfectly. Still, most of the strongest DESeq2 hits are recovered by the other methods.
+
+```{r method-summary-table}
+method_summary |>
+  knitr::kable()
+```
+
+```{r overlap-table}
+method_overlap |>
+  knitr::kable()
+```
+
+```{r method-overlap-figure, fig.cap="Overlap of thresholded DE genes across DESeq2, edgeR, and limma-voom."}
+include_figure("figures/phase7_method_overlap_venn.png", "Method overlap Venn diagram.")
+```
+
+## Interpretation
+
+The analysis supports a clear immune activation signature in acute COVID-19 PBMC samples relative to healthy controls. The differentially expressed genes and enriched pathways point toward coordinated changes in host-defense and immune-response programs. This aligns with the expected biology of acute viral infection and gives the final project a coherent story: the statistical signal is large, biologically interpretable, and supported by multiple RNA-seq modeling frameworks.
+
+The strongest caveat is that PBMC bulk RNA-seq cannot distinguish cell-intrinsic expression changes from changes in PBMC cell-type proportions. A natural next step would be cell-type deconvolution or validation against single-cell RNA-seq and the original publication's reported signatures.
+
+## Reproducibility
+
+The full project is organized as phase-specific R Markdown notebooks:
+
+```{r notebook-index}
+tibble(
+  phase = c("Phase 1", "Phase 2", "Phase 3", "Phase 4", "Phase 5", "Phase 6", "Phase 7", "Phase 8"),
+  notebook = c(
+    "README.md and scripts/install_packages.R",
+    "notebooks/01_data_loading.Rmd",
+    "notebooks/02_qc.Rmd",
+    "notebooks/03_de_analysis.Rmd",
+    "notebooks/04_visualization.Rmd",
+    "notebooks/05_enrichment.Rmd",
+    "notebooks/06_method_comparison.Rmd",
+    "notebooks/final_report.Rmd"
+  )
+) |>
+  knitr::kable()
+```
+
+To reproduce, restore `renv`, render notebooks in order, and inspect the generated HTML reports in `reports/`.
